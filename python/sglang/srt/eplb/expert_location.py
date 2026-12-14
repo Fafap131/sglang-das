@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 
 def _prefer_same_node_experts() -> bool:
+    import os
+    if os.environ.get("ROCSHMEM_IPC_MNVL") == "1":
+        return False
     from sglang.srt.elastic_ep.elastic_ep import elastic_expanded_world_enabled
 
     return (

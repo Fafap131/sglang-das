@@ -479,7 +479,12 @@ class LoadAwareReplicaSolver:
         num_gpus: int,
         ep_group=None,
         logical_to_all_physical_map_num_valid=None,
+        static_probabilities=None,
+        static_max_copies=None,
     ):
+        # Interface parity with LPLBSolver; ROCm water-fill solves online.
+        self.static_probabilities = static_probabilities
+        self.static_max_copies = static_max_copies
         if phy2log.numel() % num_gpus != 0:
             raise ValueError(
                 "Load-aware dispatch requires an equal contiguous physical "
