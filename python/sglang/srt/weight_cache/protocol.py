@@ -192,13 +192,47 @@ def _hcu_channelwise_fp8_round_trips_via_ipc(quant_config: Any) -> bool:
     return True
 
 
+
+def w4a8_ipc_enabled():
+    return os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1"
+
+
+def _hcu_dsv41_w4a8(q):
+    if not w4a8_ipc_enabled():
+        return False
+    from sglang.srt.utils import is_hcu
+
+    if not is_hcu() or _get_quant_field(q, "format") != "pack-quantized":
+        return False
+    groups = _get_quant_field(q, "config_groups")
+    if not isinstance(groups, dict) or "group_int4_routed_experts" not in groups:
+        return False
+    for name, group in groups.items():
+        if not isinstance(group, dict):
+            return False
+        w = group.get("weights") or {}
+        bits = 4 if name in ("group_int4_routed_experts", "group_int4_mtp_experts") else 8
+        if not (w.get("num_bits") == bits and w.get("type") == "int"
+                and w.get("strategy") == "channel" and w.get("symmetric")
+                and not w.get("dynamic")):
+            return False
+        if bits == 4:
+            a = group.get("input_activations") or {}
+            if not (a.get("type") == "int" and a.get("num_bits") == 8
+                    and a.get("dynamic") and a.get("strategy") == "token"):
+                return False
+    return True
+
+
 # quant_method name -> predicate(quant_config) -> bool (True == verified safe).
 # A method absent from this registry is unsupported and hard-errors.
 IPC_QUANT_ALLOWLIST = {
     "": lambda _quant_config: True,  # unquantized
     "fp8": _fp8_round_trips_via_ipc,  # only block-wise FP8 verified
     # HCU per-channel FP8 only (DeepSeek V4.1 Channel-FP8)
-    "compressed-tensors": _hcu_channelwise_fp8_round_trips_via_ipc,
+    "compressed-tensors": lambda q: (
+        _hcu_channelwise_fp8_round_trips_via_ipc(q) or _hcu_dsv41_w4a8(q)
+    ),
 }
 
 
@@ -333,6 +367,13 @@ def compute_weight_layout_stamp() -> str:
     moe = get_exec().moe
     location = moe.init_expert_location
     digest = hashlib.sha256()
+    if w4a8_ipc_enabled():
+        digest.update(b"dsv41-w4a8-per-rank-v1")
+        for key in ("SGLANG_HCU_MEGA_MOE_RUNTIME", "MEGAMOE_W4A8_DECODE_OPT_ENABLE",
+                    "SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT", "W8A8_SUPPORT_METHODS",
+                    "SGLANG_USE_W4A8_CONTIGUOUS_HIPC", "SGLANG_USE_W4A8_MASKED_HIPC",
+                    "SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK", "HSA_USERPTR_FOR_PAGED_MEM"):
+            digest.update(f"{key}={os.getenv(key)};".encode())
     digest.update(f"redundant={moe.ep_num_redundant_experts};".encode())
     if isinstance(location, str) and os.path.isfile(location):
         with open(location, "rb") as f:

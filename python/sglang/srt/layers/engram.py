@@ -832,6 +832,16 @@ def _get_host_table_group(tp_group):
     return _HostTableGroup(local_ranks)
 
 
+class _IpcShardOwner:
+    """One HSA allocation per TP shard. No handle exchange across TP ranks."""
+    rank_in_group = 0
+    world_size = 1
+
+    @staticmethod
+    def all_gather_object(value):
+        return [value]
+
+
 class _HostTable:
     """Host-memory backing for one engram table ('shared' or 'per_rank' layout).
 
@@ -851,7 +861,10 @@ class _HostTable:
                 f"Use --weight-cache-mode off, or the shared layout with "
                 f"HSA_USERPTR_FOR_PAGED_MEM=0."
             )
-        return self._shared_manager.export_ipc()
+        desc = self._shared_manager.export_ipc()
+        if self.layout == "per_rank":
+            desc["layout"] = self.layout
+        return desc
 
     @classmethod
     def attach_ipc(cls, desc: dict) -> "_HostTable":
@@ -859,7 +872,7 @@ class _HostTable:
         from sglang.srt.utils.host_shared_memory import HcuAttachedAllocation
 
         table = cls.__new__(cls)
-        table.layout = "shared"
+        table.layout = desc.get("layout", "shared")
         table.nbytes = desc["nbytes"]
         table.group = None
         table.dirty = False
@@ -889,11 +902,12 @@ class _HostTable:
         self.group = group
         self.dirty = False
         self._shared_manager = None
-        if layout == "shared" and is_hcu():
+        rank_ipc = layout == "per_rank" and os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1"
+        if (layout == "shared" or rank_ipc) and is_hcu():
             from sglang.srt.utils.host_shared_memory import HostSharedMemoryManager
 
             self._shared_manager = HostSharedMemoryManager(
-                name, group=group, use_hsa_ipc=True
+                name, group=_IpcShardOwner() if rank_ipc else group, use_hsa_ipc=True
             )
             self.bytes = self._shared_manager.malloc(shape=(nbytes,), dtype=torch.uint8)
             self.device_ptr = self._shared_manager.device_pointer(self.bytes)
@@ -984,9 +998,9 @@ class _HostTable:
             self.group.barrier()
         if self._shared_manager is not None:
             logger.info(
-                "engram host table %s: layout=shared, backend=hsa_ipc, "
-                "%.0f MiB shared by %d ranks via HostSharedMemoryManager",
-                label,
+                "engram host table %s: layout=%s, backend=hsa_ipc, "
+                "%.0f MiB per allocation, TP group size %d",
+                label, self.layout,
                 self.nbytes / 2**20,
                 self.group.world_size,
             )
@@ -1182,6 +1196,8 @@ class EngramEmbedding(nn.Module):
                 f"engram host table size mismatch: daemon {desc['nbytes']} bytes, "
                 f"engine {max(1, w_bytes + s_bytes)} bytes"
             )
+        if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1" and desc.get("layout") != "per_rank":
+            raise RuntimeError("Expected a rank-local HSA Engram allocation")
         self.host_table = _HostTable.attach_ipc(desc)
         self._bind_host_table(n, w_bytes, s_bytes)
         self._pending_host_table = None

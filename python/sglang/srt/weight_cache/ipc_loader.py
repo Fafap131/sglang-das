@@ -111,6 +111,8 @@ class IpcModelLoader(BaseModelLoader):
         cache_data = self._fetch_from_cache(model_config, device_config)
 
         if cache_data is None:
+            if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1":
+                raise RuntimeError(f"No W4A8 cache at {self.socket_path}, refusing disk fallback")
             if self.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[IpcModelLoader] Weight cache daemon not available at "
@@ -218,6 +220,9 @@ class IpcModelLoader(BaseModelLoader):
             if result.keep_alive:
                 model._ipc_imported_extra_tensors = result.keep_alive
 
+        if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1":
+            from .w4a8 import verify_experts
+            verify_experts(model, client=True)
         hook = getattr(model, "post_ipc_weight_load", None)
         if hook is not None:
             hook()

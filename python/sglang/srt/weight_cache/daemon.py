@@ -446,6 +446,9 @@ class WeightCacheDaemon:
 
     def _export_state(self):
         """Export model state entries through the selected transport backend."""
+        if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1":
+            from .w4a8 import verify_experts
+            verify_experts(self.model, client=False)
         self.state_entries.clear()
 
         # remove_duplicate=False so tied weights are recognized as parameters
@@ -645,6 +648,12 @@ class WeightCacheDaemon:
                 f"Serving {len(self.state_entries)} tensors via "
                 f"{self.transport_backend.name} transport"
             )
+            if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1":
+                # Each torch IPC serialization reserves one consumer refcount.
+                # A restart needs fresh handles, never a second weight load.
+                if getattr(self, "_ipc_handles_consumed", False):
+                    self._export_state()
+                self._ipc_handles_consumed = True
             self.transport_backend.send_fetch_state_response(
                 conn,
                 config=self.config.to_dict(),
@@ -731,7 +740,14 @@ def run_weight_cache_daemon(
     _await_cluster_ready_to_serve(
         timeout=resolving_view(server_args).weight_cache_timeout
     )
-    daemon.serve()
+    try:
+        daemon.serve()
+    finally:
+        if os.getenv("SGLANG_HCU_DSV41_W4A8_IPC") == "1":
+            import gc
+            daemon.shutdown()
+            gc.collect()
+            torch.cuda.ipc_collect()
 
 
 def _await_cluster_ready_to_serve(timeout: int) -> None:
