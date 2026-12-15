@@ -545,7 +545,15 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
         if getattr(moe.experts, "_mega_moe_hcu_int4_weights", False):
             raise RuntimeError("HCU INT4 MegaMoE requires --disable-cuda-graph")
         if getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False):
-            raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
+            w4a8_decode_ok = False
+            if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
+                try:
+                    import deepgemm.mega as _dm
+                    w4a8_decode_ok = hasattr(_dm._C, "w4a8_decode_mega_moe")
+                except Exception:
+                    w4a8_decode_ok = False
+            if not w4a8_decode_ok:
+                raise RuntimeError("HCU W4A8 MegaMoE requires disabled CUDA graphs")
         # deepgemm.mega supports capture with the graph's static padded rows;
         # topk masks the non-token rows. Keep the same prepared weights/runtime
         # during capture rather than falling back to the generic MoE runner.
@@ -753,8 +761,11 @@ def _run_mega_routed(
             # to a stable device address alongside the eager top-k outputs.
             if (
                 _is_hcu
-                and envs.SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES.get()
                 and forward_batch is not None
+                and (
+                    envs.SGLANG_HCU_MEGAMOE_SKIP_PADDED_ROUTES.get()
+                    or getattr(moe.experts, "_mega_moe_hcu_w4a8_weights", False)
+                )
             ):
                 num_token_non_padded = forward_batch.moe_num_token_non_padded()
             topk_ids, topk_weights = _mega_topk(
@@ -894,6 +905,19 @@ def run_mega_routed_experts(
                 if runtime == _HCU_MEGA_MOE_RUNTIME_MEGAMOE
                 else _run_deep_gemm_hcu_w4a8_mega_moe
             )
+            fused_scale_in_preprocess = (
+                runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+                and getattr(buf, "decode", False)
+                and os.environ.get("MEGAMOE_FUSED_PREPROCESS", "1") != "0"
+            )
+            w4a8_kwargs = (
+                {
+                    "num_token_non_padded": num_token_non_padded,
+                    "routed_scaling_factor": routed_scaling_factor if fused_scale_in_preprocess else 1.0,
+                }
+                if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM
+                else {}
+            )
             y = run_w4a8(
                 hidden_states,
                 topk_ids,
@@ -901,8 +925,9 @@ def run_mega_routed_experts(
                 experts,
                 buf,
                 activation_clamp=activation_clamp,
+                **w4a8_kwargs,
             )
-            if routed_scaling_factor != 1.0:
+            if routed_scaling_factor != 1.0 and not fused_scale_in_preprocess:
                 y.mul_(routed_scaling_factor)
             return y
         run_hcu = (
@@ -1166,20 +1191,43 @@ def _run_standalone_hcu_w8a8_mega_moe(
 
 
 def _run_deep_gemm_hcu_w4a8_mega_moe(
-    hidden_states, topk_ids, topk_weights, experts, buf, *, activation_clamp=None
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    experts,
+    buf,
+    *,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    routed_scaling_factor: float = 1.0,
+    activation_clamp=None,
 ):
     import deepgemm.mega
 
     tokens, hidden = hidden_states.shape
     if tokens:
-        deepgemm.mega.mega_moe_preprocess(
-            hidden_states.to(torch.bfloat16).contiguous(),
-            topk_ids.contiguous(),
-            topk_weights.contiguous(),
-            buf,
-            tokens,
-            mode="w4a8",
-        )
+        if getattr(buf, "decode", False) and os.environ.get("MEGAMOE_FUSED_PREPROCESS", "1") != "0":
+            deepgemm.mega.mega_moe_preprocess(
+                hidden_states.to(torch.bfloat16).contiguous(),
+                topk_ids.contiguous(),
+                topk_weights.contiguous(),
+                buf,
+                tokens,
+                mode="w4a8",
+                num_token_non_padded=num_token_non_padded,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+        else:
+            deepgemm.mega.mega_moe_preprocess(
+                hidden_states.to(torch.bfloat16).contiguous(),
+                topk_ids.contiguous(),
+                topk_weights.contiguous(),
+                buf,
+                tokens,
+                mode="w4a8",
+            )
+            if num_token_non_padded is not None and getattr(buf, "decode", False):
+                _fill_padded_rows(buf.topk_idx[:tokens], num_token_non_padded, -1)
+                _fill_padded_rows(buf.topk_weights[:tokens], num_token_non_padded, 0.0)
     y = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device)
     # Empty ranks still join the fused kernel's peer-memory barriers.
     deepgemm.mega.fp8_mega_moe(
@@ -1239,7 +1287,15 @@ def build_hcu_w4a8_mega_moe_experts_weights(experts) -> None:
             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
         )
     if not cuda_graph_fully_disabled():
-        raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
+        w4a8_decode_supported = False
+        if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
+            try:
+                import deepgemm.mega as _dm
+                w4a8_decode_supported = hasattr(_dm._C, "w4a8_decode_mega_moe")
+            except Exception:
+                w4a8_decode_supported = False
+        if not w4a8_decode_supported:
+            raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
     if runtime == _HCU_MEGA_MOE_RUNTIME_DEEP_GEMM:
         from deepgemm.mega import tile256_gate_up
 
