@@ -333,6 +333,16 @@ def get_paged_mqa_logits_schedule(
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
     and only valid for paged_mqa_logits_fp4 called with the same value."""
+    # BEGIN sglang-deepgemm-fp4-patch get_paged_mqa_logits_schedule
+    if _is_hcu:
+        from deepgemm import get_paged_mqa_logits_fp4_metadata
+
+        return get_paged_mqa_logits_fp4_metadata(
+            _int32_lens(context_lens),
+            block_kv=64,
+            rows_per_request=rows_per_request,
+        )
+    # END sglang-deepgemm-fp4-patch get_paged_mqa_logits_schedule
     op, attention = _lightop_modules()
     lens = _int32_lens(context_lens)
     if hasattr(op, "get_paged_mqa_logits_fp4_metadata"):
@@ -370,6 +380,22 @@ def paged_mqa_logits_fp4(
     every that many rows one verify request, all reading the block table row of
     the first; the kernel then reads each KV tile once per pair of rows, with
     bit-identical logits. ``schedule`` must be planned with the same value."""
+    # BEGIN sglang-deepgemm-fp4-patch paged_mqa_logits_fp4
+    if _is_hcu:
+        from deepgemm import fp8_fp4_paged_mqa_logits
+
+        return fp8_fp4_paged_mqa_logits(
+            q,
+            k_cache,
+            weights,
+            _int32_lens(context_lens),
+            block_table,
+            schedule,
+            max_context_len,
+            table_block_size=table_block_size,
+            rows_per_request=rows_per_request,
+        )
+    # END sglang-deepgemm-fp4-patch paged_mqa_logits_fp4
     op, _ = _lightop_modules()
     q_fp4, q_sf = q
     # Older builds lack the trailing argument; pass it only when pairing.
