@@ -1242,6 +1242,9 @@ class Envs:
     # rows point their compact index at it. Only takes effect with the LightOp
     # gather above (i.e. FP8 KV cache); left unset, it is skipped silently otherwise.
     SGLANG_DSV4_HCU_BF16_GATHER_DEDUP = EnvBool(True)
+    # W4A8 BS3–BS32 target VERIFY with compact FlashMLA indices.
+    # Requires LightOp compact + dual dedup and persistent per-pool owner maps.
+    SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP = EnvBool(True)
     # Upper bound on query tokens for the dedup path; larger verify/draft
     # batches keep the plain gather. Measured >=2x faster up to 8192 queries
     # (bench_dsv4_gather_dedup.py, 4 verify tokens); untested beyond that.

@@ -25,6 +25,7 @@ def workspace_methods():
     names = {
         "_allocate_dsv4_bf16_flashmla_workspace",
         "_get_dsv4_bf16_flashmla_workspace",
+        "_get_dsv4_bf16_gather_dedup_state",
         "_prepare_dsv4_bf16_flashmla_inputs",
         "_try_prepare_dsv4_w4a8_bf16_inputs",
     }
@@ -42,6 +43,10 @@ def workspace_methods():
         device="cpu",
         _dsv4_bf16_flashmla_decode=True,
         _dsv4_compact_gather_enabled=True,
+        _dsv4_verify_compact_dedup=False,
+        _dsv4_bf16_gather_dedup_max_queries=8192,
+        _dsv4_bf16_gather_dedup_state={},
+        _dsv4_bf16_gather_dedup_warned=False,
         _dsv4_bf16_flashmla_workspaces={},
     )
     for name in names:
@@ -117,7 +122,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
             for n in cls.body
             if isinstance(n, ast.FunctionDef) and n.name == "_forward_flash_mla_decode"
         )
-        mode = SimpleNamespace(is_idle=lambda: False)
+        mode = SimpleNamespace(is_decode=lambda: True)
         scope = {
             "torch": torch,
             "Optional": Optional,
@@ -154,6 +159,7 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
         for compact_result in (prepared, None):
             obj = SimpleNamespace(
                 _dsv4_bf16_flashmla_decode=True,
+                _use_dsv4_bf16_gather_dedup=Mock(return_value=False),
                 _try_prepare_dsv4_w4a8_bf16_inputs=Mock(return_value=compact_result),
                 _prepare_dsv4_bf16_flashmla_inputs=Mock(return_value=prepared),
                 _build_flash_mla_input_dict=Mock(return_value={}),
@@ -273,6 +279,99 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
                     compact.assert_not_called()
                     plain.assert_called_once()
 
+    def test_verify_dedup_requires_opt_in_and_warmed_owner_maps(self):
+        obj = workspace_methods()
+        obj._dsv4_lightop_bf16_gather = True
+        obj.is_dspark_draft = False
+        obj._dsv4_lightop_kvcache_op = Mock()
+        package, api = ModuleType("lightop"), ModuleType("lightop.kvcache")
+        package.kvcache = api
+        compact = api.dsv4_gather_upconvert_compact_k_cache_paged = Mock()
+        module = ModuleType("sglang.kernels.ops.attention.dsv4_verify_gather")
+        dedup = module.gather_verify_dedup = Mock()
+        cache = torch.zeros((1, 256, 1, 584), dtype=torch.uint8).as_subclass(
+            CudaLikeTensor
+        )
+        mode = SimpleNamespace(
+            is_target_verify=lambda: True, is_draft_extend_v2=lambda: False
+        )
+        inputs = dict(
+            logical_forward_mode=mode,
+            swa_k_cache=cache,
+            swa_indices=torch.zeros((72, 1, 128), dtype=torch.int32),
+            swa_topk_lengths=torch.full((72,), 128, dtype=torch.int32),
+            extra_k_cache=cache,
+            extra_indices=torch.zeros((72, 1, 512), dtype=torch.int32),
+            extra_topk_lengths=torch.full((72,), 512, dtype=torch.int32),
+        )
+        with (
+            patch.dict(
+                sys.modules,
+                {"lightop": package, "lightop.kvcache": api, module.__name__: module},
+            ),
+            patch.object(torch.cuda, "is_current_stream_capturing", return_value=False)
+            as capturing,
+        ):
+            prepare = obj._try_prepare_dsv4_w4a8_bf16_inputs
+            prepare(**inputs)
+            self.assertEqual(compact.call_args.kwargs["reuse_group"], 1)
+            self.assertFalse(obj._dsv4_bf16_gather_dedup_state)
+            obj._dsv4_verify_compact_dedup = True
+            obj._dsv4_bf16_gather_dedup_warned = True
+            capturing.return_value = True
+            prepare(**inputs)
+            dedup.assert_not_called()
+            self.assertEqual(compact.call_count, 2)
+            capturing.return_value = False
+            self.assertIs(prepare(**inputs), dedup.return_value)
+            self.assertEqual(len(obj._dsv4_bf16_gather_dedup_state), 2)
+            capturing.return_value = True
+            self.assertIs(prepare(**inputs), dedup.return_value)
+            mode.is_target_verify = lambda: False
+            prepare(**inputs)
+            self.assertEqual(compact.call_count, 3)
+            self.assertEqual(dedup.call_count, 2)
+            mode.is_target_verify = lambda: True
+            inputs.update(
+                swa_indices=torch.zeros((96, 1, 128), dtype=torch.int32),
+                swa_topk_lengths=torch.full((96,), 128, dtype=torch.int32),
+                extra_indices=torch.zeros((96, 1, 512), dtype=torch.int32),
+                extra_topk_lengths=torch.full((96,), 512, dtype=torch.int32),
+            )
+            obj._get_dsv4_bf16_flashmla_workspace = Mock(
+                return_value=(None, None)
+            )
+            obj._dsv4_bf16_gather_dedup_max_queries = 95
+            prepare(**inputs)
+            self.assertEqual(compact.call_count, 4)
+            self.assertEqual(dedup.call_count, 2)
+            obj._dsv4_bf16_gather_dedup_max_queries = 96
+            self.assertIs(prepare(**inputs), dedup.return_value)
+            self.assertEqual(dedup.call_count, 3)
+            obj._dsv4_bf16_gather_dedup_max_queries = 8192
+            for num_queries, expect_dedup in (
+                (6, False),
+                (12, False),
+                (18, True),
+                (19, False),
+                (192, True),
+                (198, False),
+            ):
+                with self.subTest(num_queries=num_queries):
+                    inputs.update(
+                        swa_indices=torch.zeros((num_queries, 1, 128), dtype=torch.int32),
+                        swa_topk_lengths=torch.full((num_queries,), 128, dtype=torch.int32),
+                        extra_indices=torch.zeros((num_queries, 1, 512), dtype=torch.int32),
+                        extra_topk_lengths=torch.full((num_queries,), 512, dtype=torch.int32),
+                    )
+                    previous_calls = dedup.call_count
+                    previous_compact_calls = compact.call_count
+                    prepare(**inputs)
+                    self.assertEqual(dedup.call_count - previous_calls, int(expect_dedup))
+                    self.assertEqual(
+                        compact.call_count - previous_compact_calls, int(not expect_dedup)
+                    )
+
     def test_mixed_w4a8_checkpoint_is_not_misclassified_by_other_8bit_weights(self):
         self.assertEqual(model_family(w4a8_config()), "w4a8")
 
@@ -333,8 +432,10 @@ class TestBF16GatherModelDispatch(unittest.TestCase):
         ):
             obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 128)
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "before CUDA graph capture"):
-                obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 64)
+            kv, ids = obj._get_dsv4_bf16_flashmla_workspace("swa", 2, 64)
+            self.assertEqual(kv.shape, (2, 64, 1, 512))
+            self.assertEqual(ids.shape, (2, 1, 64))
+            self.assertFalse(obj._dsv4_bf16_flashmla_workspaces)
 
 
 class TestBF16GatherWorkspace(unittest.TestCase):

@@ -1982,6 +1982,12 @@ class DeepseekV4AttnBackend(
             model_runner.model_config.hf_quant_config
         )
         self._dsv4_compact_gather_enabled = self._dsv4_bf16_gather_family == "w4a8"
+        self._dsv4_verify_compact_dedup = (
+            envs.SGLANG_DSV4_HCU_VERIFY_COMPACT_DEDUP.get()
+            and self._dsv4_bf16_gather_dedup
+            and self._dsv4_bf16_gather_dedup_max_queries >= 18
+            and self.speculative_num_draft_tokens == 6
+        )
         self._dsv4_query_reuse_zero_lengths = (
             torch.zeros(64, dtype=torch.int32, device=self.device)
             if self._dsv4_compact_gather_enabled
@@ -6761,6 +6767,41 @@ class DeepseekV4AttnBackend(
                 gathered, compact = self._get_dsv4_bf16_flashmla_workspace(
                     slot, num_queries, swa_topk + extra_topk
                 )
+                # At BS12, group=6 alone was slower than group=1. Share by
+                # physical location instead, preserving each query's KV order.
+                if (
+                    self._dsv4_verify_compact_dedup
+                    and target_mode
+                    and not self.is_dspark_draft
+                    and dual
+                    and 18 <= num_queries <= 192
+                    and num_queries % 6 == 0
+                    and num_queries <= self._dsv4_bf16_gather_dedup_max_queries
+                    and (swa_topk, extra_topk) == (128, 512)
+                    and page in (128, 256)
+                ):
+                    swa_state = self._get_dsv4_bf16_gather_dedup_state(
+                        "swa", swa_k_cache
+                    )
+                    extra_state = self._get_dsv4_bf16_gather_dedup_state("extra", extra)
+                    if swa_state is not None and extra_state is not None:
+                        from sglang.kernels.ops.attention.dsv4_verify_gather import (
+                            gather_verify_dedup,
+                        )
+
+                        return gather_verify_dedup(
+                            self._dsv4_lightop_kvcache_op,
+                            swa_k_cache,
+                            swa_ids,
+                            swa_lens,
+                            swa_state,
+                            extra,
+                            extra_ids,
+                            extra_lens,
+                            extra_state,
+                            gathered,
+                            compact,
+                        )
                 compact_gather(
                     swa_k_cache.view(torch.uint8),
                     swa_ids,
