@@ -326,6 +326,14 @@ def schedule_rows_supported(num_rows: int, rows_per_request: int = 1) -> bool:
     return aligned in _LEGACY_SCHEDULE_ALIGNED_ROWS
 
 
+def _fp4_request_ids(lens: torch.Tensor, rows_per_request: int) -> Optional[torch.Tensor]:
+    if rows_per_request == 1:
+        return None
+    if rows_per_request < 1 or lens.size(0) % rows_per_request:
+        raise ValueError("Expected complete, consecutive FP4 request groups")
+    return torch.arange(lens.size(0), dtype=torch.int32, device=lens.device) // rows_per_request
+
+
 def get_paged_mqa_logits_schedule(
     context_lens: torch.Tensor, rows_per_request: int = 1
 ) -> torch.Tensor:
@@ -333,16 +341,15 @@ def get_paged_mqa_logits_schedule(
     rows' ``context_lens`` (``[rows]`` or ``[rows, 1]``), split 256 positions.
     With ``rows_per_request > 1`` it is planned on the kernel's row pairs instead,
     and only valid for paged_mqa_logits_fp4 called with the same value."""
-    # BEGIN sglang-deepgemm-fp4-patch get_paged_mqa_logits_schedule
     if _is_hcu:
-        from deepgemm import get_paged_mqa_logits_fp4_metadata
+        from deepgemm import get_paged_mqa_logits_metadata
 
-        return get_paged_mqa_logits_fp4_metadata(
-            _int32_lens(context_lens),
-            block_kv=64,
-            rows_per_request=rows_per_request,
+        lens = _int32_lens(context_lens).view(-1, 1)
+        if not lens.numel():
+            return None
+        return get_paged_mqa_logits_metadata(
+            lens, block_kv=64, indices=_fp4_request_ids(lens, rows_per_request)
         )
-    # END sglang-deepgemm-fp4-patch get_paged_mqa_logits_schedule
     op, attention = _lightop_modules()
     lens = _int32_lens(context_lens)
     if hasattr(op, "get_paged_mqa_logits_fp4_metadata"):
@@ -380,22 +387,21 @@ def paged_mqa_logits_fp4(
     every that many rows one verify request, all reading the block table row of
     the first; the kernel then reads each KV tile once per pair of rows, with
     bit-identical logits. ``schedule`` must be planned with the same value."""
-    # BEGIN sglang-deepgemm-fp4-patch paged_mqa_logits_fp4
     if _is_hcu:
-        from deepgemm import fp8_fp4_paged_mqa_logits
+        # A candidate table may index subpages of a larger physical KV page.
+        if table_block_size == k_cache.size(1) and table_block_size in (8, 64):
+            from deepgemm import fp8_fp4_paged_mqa_logits
 
-        return fp8_fp4_paged_mqa_logits(
-            q,
-            k_cache,
-            weights,
-            _int32_lens(context_lens),
-            block_table,
-            schedule,
-            max_context_len,
-            table_block_size=table_block_size,
-            rows_per_request=rows_per_request,
-        )
-    # END sglang-deepgemm-fp4-patch paged_mqa_logits_fp4
+            lens = _int32_lens(context_lens).view(-1, 1)
+            ids = _fp4_request_ids(lens, rows_per_request)
+            if schedule is not None and (schedule.dtype == torch.int64) != (ids is not None):
+                schedule = None
+            return fp8_fp4_paged_mqa_logits(
+                q, k_cache, weights, lens, block_table, schedule, max_context_len,
+                indices=ids,
+            )
+        # LightOp must never consume a DeepGEMM plan.
+        schedule = None
     op, _ = _lightop_modules()
     q_fp4, q_sf = q
     # Older builds lack the trailing argument; pass it only when pairing.
