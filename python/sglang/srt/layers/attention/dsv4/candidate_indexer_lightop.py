@@ -21,6 +21,143 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
+import os
+import triton
+import triton.language as tl
+from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+
+
+def _use_fast_candidate_topk() -> bool:
+    return os.environ.get("SGLANG_HCU_FAST_CANDIDATE_TOPK", "1") == "1"
+
+
+@triton.jit
+def _hcu_block_max_vec_kernel(
+    logits_ptr,
+    seq_lens_ptr,
+    block_max_ptr,
+    nblocks_ptr,
+    valid_lens_ptr,
+    stride_lr,
+    stride_br,
+    topk_blocks: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_ELEMS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    r = tl.program_id(0)
+    sp = tl.program_id(1)
+    slen = tl.load(seq_lens_ptr + r)
+    nb = (slen + BLOCK_SIZE - 1) // BLOCK_SIZE
+    if sp == 0:
+        tl.store(nblocks_ptr + r, nb)
+        kept = tl.minimum(nb, topk_blocks)
+        last_len = slen - (nb - 1) * BLOCK_SIZE
+        vlen = tl.where(slen > 0, (kept - 1) * BLOCK_SIZE + last_len, 0)
+        tl.store(valid_lens_ptr + r, vlen)
+
+    TILE_BLOCKS: tl.constexpr = TILE_ELEMS // BLOCK_SIZE
+    total_tiles = (nb + TILE_BLOCKS - 1) // TILE_BLOCKS
+    row_l = logits_ptr + r * stride_lr
+    row_b = block_max_ptr + r * stride_br
+    offs_1d = tl.arange(0, TILE_ELEMS)
+    offs_b = tl.arange(0, TILE_BLOCKS)
+
+    for t in range(sp, total_tiles, NUM_SPLITS):
+        e_base = t * TILE_ELEMS
+        b_base = t * TILE_BLOCKS
+        if e_base + TILE_ELEMS <= slen:
+            vals = tl.load(row_l + e_base + offs_1d)
+        else:
+            vals = tl.load(
+                row_l + e_base + offs_1d,
+                mask=(e_base + offs_1d) < slen,
+                other=-float("inf"),
+            )
+        bmax = tl.max(tl.reshape(vals, (TILE_BLOCKS, BLOCK_SIZE)), axis=1)
+        b_idx = b_base + offs_b
+        bmax = tl.where(b_idx == nb - 1, float("inf"), bmax)
+        if b_base + TILE_BLOCKS <= nb:
+            tl.store(row_b + b_idx, bmax)
+        else:
+            tl.store(row_b + b_idx, bmax, mask=b_idx < nb)
+
+
+@triton.jit
+def _hcu_sort_and_map_blocks_kernel(
+    raw_blks_ptr,
+    nblocks_ptr,
+    page_table_ptr,
+    phys_blocks_ptr,
+    stride_pt,
+    BLOCKS_PER_PAGE: tl.constexpr,
+    K: tl.constexpr,
+):
+    r = tl.program_id(0)
+    nb = tl.load(nblocks_ptr + r)
+    kept = tl.minimum(nb, K)
+    k_offs = tl.arange(0, K)
+    raw = tl.load(raw_blks_ptr + r * K + k_offs)
+    key = tl.where(raw >= 0, raw, 0x7FFFFFFF)
+    s = tl.sort(key)
+    valid = k_offs < kept
+    blk = tl.where(valid, s, 0)
+    page_idx = blk // BLOCKS_PER_PAGE
+    blk_in_page = blk % BLOCKS_PER_PAGE
+    phys_page = tl.load(
+        page_table_ptr + r * stride_pt + page_idx, mask=valid, other=0
+    )
+    phys_blk = tl.where(valid, phys_page * BLOCKS_PER_PAGE + blk_in_page, 0)
+    tl.store(phys_blocks_ptr + r * K + k_offs, phys_blk)
+
+
+def _fast_candidate_block_table(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    topk_blocks: int,
+    block_size: int,
+    topk_plan: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, width = logits.shape
+    max_nblocks = (width + block_size - 1) // block_size
+    stride_b = ((max_nblocks + 3) // 4) * 4
+    block_max = torch.empty((rows, stride_b), dtype=torch.float32, device=logits.device)
+    nblocks = torch.empty((rows,), dtype=torch.int32, device=logits.device)
+    valid_lens = torch.empty((rows,), dtype=torch.int32, device=logits.device)
+    _hcu_block_max_vec_kernel[(rows, 2)](
+        logits,
+        seq_lens,
+        block_max,
+        nblocks,
+        valid_lens,
+        logits.stride(0),
+        block_max.stride(0),
+        topk_blocks=topk_blocks,
+        BLOCK_SIZE=block_size,
+        TILE_ELEMS=2048,
+        NUM_SPLITS=2,
+        num_warps=4,
+    )
+    raw_blks = torch.empty((rows, topk_blocks), dtype=torch.int32, device=logits.device)
+    topk_transform_paged_v2(
+        block_max[:, :max_nblocks], nblocks, None, raw_blks, 1, topk_plan
+    )
+    phys_blocks = torch.empty(
+        (rows, topk_blocks), dtype=torch.int32, device=logits.device
+    )
+    _hcu_sort_and_map_blocks_kernel[(rows,)](
+        raw_blks,
+        nblocks,
+        page_table,
+        phys_blocks,
+        page_table.stride(0),
+        BLOCKS_PER_PAGE=page_size // block_size,
+        K=topk_blocks,
+        num_warps=8,
+    )
+    return phys_blocks, valid_lens
 
 from sglang.kernels.ops.attention.dsv4 import lightop_indexer
 from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged
@@ -118,6 +255,24 @@ class LightopCandidateIndexer:
 
     @staticmethod
     def _dense_topk(logits, seq_lens, metadata, page_indices, raw_indices) -> None:
+        if (
+            _use_fast_candidate_topk()
+            and metadata.use_topk_v2
+            and logits.dtype == torch.float32
+            and logits.stride(0) % 4 == 0
+            and metadata.topk_metadata.ndim == 2
+            and metadata.topk_metadata.shape[0] == logits.shape[0] + 1
+        ):
+            topk_transform_paged_v2(
+                logits,
+                seq_lens,
+                metadata.page_table,
+                page_indices,
+                metadata.compressed_page_size,
+                metadata.topk_metadata,
+                raw_indices,
+            )
+            return
         topk_transform_paged(
             logits,
             seq_lens,
@@ -134,14 +289,35 @@ class LightopCandidateIndexer:
         metadata,
         native_8bit: bool = False,
     ) -> LightopBlockTable:
-        phys_blocks, valid_lens = lightop_indexer.candidate_block_table(
-            logits,
-            seq_lens,
-            metadata.page_table,
-            metadata.compressed_page_size,
-            self.topk_blocks,
-            self.block_size,
-        )
+        if (
+            _use_fast_candidate_topk()
+            and metadata.use_topk_v2
+            and logits.dtype == torch.float32
+            and self.block_size == 8
+            and (self.topk_blocks & (self.topk_blocks - 1)) == 0
+            and self.topk_blocks <= 2048
+            and metadata.compressed_page_size % self.block_size == 0
+            and metadata.topk_metadata.ndim == 2
+            and metadata.topk_metadata.shape[0] == logits.shape[0] + 1
+        ):
+            phys_blocks, valid_lens = _fast_candidate_block_table(
+                logits,
+                seq_lens,
+                metadata.page_table,
+                metadata.compressed_page_size,
+                self.topk_blocks,
+                self.block_size,
+                metadata.topk_metadata,
+            )
+        else:
+            phys_blocks, valid_lens = lightop_indexer.candidate_block_table(
+                logits,
+                seq_lens,
+                metadata.page_table,
+                metadata.compressed_page_size,
+                self.topk_blocks,
+                self.block_size,
+            )
         schedule = None
         if not native_8bit and lightop_indexer.schedule_rows_supported(
             valid_lens.numel()
@@ -192,6 +368,24 @@ class LightopCandidateIndexer:
                 self.topk_blocks * self.block_size,
                 table_block_size=self.block_size,
             )
+        if (
+            _use_fast_candidate_topk()
+            and inputs.metadata.use_topk_v2
+            and logits.dtype == torch.float32
+            and logits.stride(0) % 4 == 0
+            and inputs.metadata.topk_metadata.ndim == 2
+            and inputs.metadata.topk_metadata.shape[0] == logits.shape[0] + 1
+        ):
+            topk_transform_paged_v2(
+                logits,
+                table.valid_lens,
+                table.phys_blocks,
+                page_indices,
+                self.block_size,
+                inputs.metadata.topk_metadata,
+                None,
+            )
+            return
         topk_transform_paged(
             logits,
             table.valid_lens,
