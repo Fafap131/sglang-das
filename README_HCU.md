@@ -131,6 +131,26 @@ python -m pytest -q test/ci_tests/test_dsv41_fp8_indexer.py
 接入依据：LightOp 上述固定提交的 Python API、pybind、paged scorer 和 CI 测试；
 框架侧复用本仓库 `95c3a0c0b0` 的 native INT8 Prefill/Decode 路径。
 
+## DeepSeek-V4.1 解码侧热点专家分流（可选）
+
+`--ep-static-dispatch-policy near` 先用 `locality_fair` 建立静态映射，再按每个来源卡本步的实际负载分配热点副本。只调整物理专家 ID，保留逻辑专家、TopK 顺序和权重。EP16 对跨节点分配增加虚拟代价，统计只计入真实路由。该策略不增加跨卡集合通信。
+
+每节点使用 8 个连续 EP rank。下面的参数片段分别对应两份独立的布局文件，启动前请设置 `LAYOUT_EP8` 或 `LAYOUT_EP16` 为容器内可读取的文件路径。
+
+```bash
+# EP8，单机，384 个逻辑专家，每卡 56 个槽，前 9 个是热点
+--ep-dispatch-algorithm static --ep-static-dispatch-policy near \
+--ep-num-redundant-experts 64 --init-expert-location "$LAYOUT_EP8" \
+--moe-a2a-backend megamoe
+
+# EP16，双机，384 个逻辑专家，每卡 30 个槽，前 5 个是热点
+--ep-dispatch-algorithm static --ep-static-dispatch-policy near \
+--ep-num-redundant-experts 96 --init-expert-location "$LAYOUT_EP16" \
+--moe-a2a-backend deepep --deepep-mode low_latency
+```
+
+布局文件使用 `physical_to_logical_map`，形状为 [层数, 物理专家总数]，物理槽位按 rank 连续排列。每层内，各 rank 开头的热点槽位必须按相同顺序对应相同逻辑专家。加载时自动检测所有层共有的连续热点槽数。每层需要覆盖所有逻辑专家，单卡内不能重复。请保持布局固定，关闭 `--enable-eplb`。仅对至多 512 行、无融合共享专家的连续 top-6 路由做分流，其他形状保留静态映射。使用集成版时请直接加载本仓库代码，无需额外的路由补丁。
+
 ## PD 分离
 
 ### Requirements

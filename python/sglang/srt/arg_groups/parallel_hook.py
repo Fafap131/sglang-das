@@ -751,9 +751,9 @@ def handle_elastic_ep(server_args: Any):
 
 def handle_eplb_and_dispatch(server_args: Any):
     cfg = resolving_view(server_args)
-    if cfg.ep_static_dispatch_policy not in ("nearest", "locality_fair"):
+    if cfg.ep_static_dispatch_policy not in ("nearest", "locality_fair", "near"):
         raise ValueError(
-            "--ep-static-dispatch-policy must be one of 'nearest' or 'locality_fair'."
+            "--ep-static-dispatch-policy must be 'nearest', 'locality_fair' or 'near'."
         )
 
     if cfg.enable_eplb and (cfg.expert_distribution_recorder_mode is None):
@@ -786,10 +786,27 @@ def handle_eplb_and_dispatch(server_args: Any):
         and cfg.ep_dispatch_algorithm != "static"
     ):
         raise ValueError(
-            "--ep-static-dispatch-policy locality_fair requires "
-            "--ep-dispatch-algorithm static. It configures a startup-time "
-            "source-rank-to-replica map, not dynamic token balancing."
+            f"--ep-static-dispatch-policy {cfg.ep_static_dispatch_policy} "
+            "requires --ep-dispatch-algorithm static."
         )
+
+    if cfg.ep_static_dispatch_policy == "near":
+        resolved = resolved_view(server_args)
+        if cfg.enable_eplb or cfg.init_expert_location == "trivial":
+            raise ValueError(
+                "near requires a fixed --init-expert-location with replicated "
+                "leading slots and cannot be combined with --enable-eplb."
+            )
+        if (
+            not is_hcu()
+            or resolved.moe_a2a_backend not in ("megamoe", "deepep")
+            or resolved.ep_size not in (8, 16)
+            or resolved.ep_size != 8 * cfg.nnodes
+        ):
+            raise ValueError(
+                "near requires HCU MegaMoE or DeepEP with eight EP ranks "
+                "per node on one or two nodes."
+            )
 
     # `dynamic` / `fake` switch to the row-index pick; `static` reads a
     # per-rank table and `lp` samples inside its kernel.

@@ -13,6 +13,7 @@ import torch
 from sglang.srt.eplb.expert_location import (
     _assign_locality_fair_experts,
     _compute_logical_to_all_physical_map,
+    _near_hot_slots,
     append_trivial_expert_slots,
     compute_logical_to_rank_dispatch_physical_map,
 )
@@ -39,6 +40,7 @@ def _published(
         nnodes=nnodes,
         moe_a2a_backend=moe_a2a_backend,
         ep_join_mode=ep_join_mode,
+        ep_dispatch_algorithm="static",
         ep_static_dispatch_policy=ep_static_dispatch_policy,
     )
 
@@ -366,6 +368,48 @@ class TestLocalityFairStaticDispatch(CustomTestCase):
         for overrides in invalid_overrides:
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 _assign_locality_fair_experts(**(valid | overrides))
+
+
+class TestNearStaticDispatch(CustomTestCase):
+    def test_infer_common_prefix(self):
+        for ep in (8, 16):
+            # The two hot experts can swap order between layers.
+            slots = torch.tensor([[0, 1, 2 + rank] for rank in range(ep)])
+            layout = torch.stack([slots, slots[:, [1, 0, 2]]]).flatten(1)
+            self.assertEqual(_near_hot_slots(layout, ep, ep + 2), 2)
+            layout[1, :2] = layout[1, :2].flip(0)
+            with self.assertRaisesRegex(ValueError, "replicated prefix"):
+                _near_hot_slots(layout, ep, ep + 2)
+
+    def test_reject_duplicate_or_missing_experts(self):
+        slots = torch.tensor([[0, i + 1] for i in range(8)]).reshape(1, -1)
+        with self.assertRaisesRegex(ValueError, "every logical expert"):
+            _near_hot_slots(slots, 8, 10)
+        slots[0, 1] = 0
+        with self.assertRaisesRegex(ValueError, "unique experts"):
+            _near_hot_slots(slots, 8, 9)
+
+    def test_near_starts_from_locality_fair(self):
+        layout = torch.tensor([[0, i + 1] for i in range(8)]).reshape(1, -1)
+        maps = []
+        for policy in ("locality_fair", "near"):
+            with _published(8, 1, ep_static_dispatch_policy=policy):
+                replicas = _compute_logical_to_all_physical_map(layout, 9, 8, 3)
+                maps.append(
+                    compute_logical_to_rank_dispatch_physical_map(replicas, 8, 16, 3)
+                )
+        self.assertTrue(torch.equal(*maps))
+        self.assertEqual(maps[1][0, 0].item(), 6)
+
+    def test_near_requires_fixed_placement(self):
+        args = ServerArgs(
+            model_path="dummy",
+            moe_a2a_backend="deepep",
+            ep_dispatch_algorithm="static",
+            ep_static_dispatch_policy="near",
+        )
+        with self.assertRaisesRegex(ValueError, "fixed"):
+            handle_eplb_and_dispatch(args)
 
 
 if __name__ == "__main__":

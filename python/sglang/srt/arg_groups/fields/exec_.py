@@ -934,13 +934,14 @@ class ExecMoe(msgspec.Struct):
         "The algorithm to choose ranks for redundant experts in expert parallel.",
     ] = None
     ep_static_dispatch_policy: A[
-        Literal["nearest", "locality_fair"],
+        Literal["nearest", "locality_fair", "near"],
         "Choose the replica-selection policy for static expert dispatch. "
         "`nearest` preserves the legacy nearest-replica behavior. "
         "`locality_fair` builds a deterministic source-rank-to-replica map "
         "that preserves same-GPU, then same-node locality while balancing "
         "static bindings among equally local replicas; it does not rebalance "
-        "live token traffic.",
+        "live token traffic. `near` adds per-source token balancing over "
+        "replicated leading slots for HCU top-6 decode (EP8/EP16).",
     ] = "nearest"
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False

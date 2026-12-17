@@ -631,8 +631,16 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
-    # can optimize (e.g. fuse / compile)
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+        if (
+            topk_ids.is_cuda
+            and getattr(self._expert_location_metadata, "near_hot_slots", 0)
+            and topk_ids.dtype in (torch.int32, torch.int64)
+        ):
+            from sglang.srt.eplb.near_dispatch import record
+
+            record(topk_ids, self._data[layer_idx])
+            return
         topk_ids = topk_ids.flatten()
         mask = (topk_ids >= 0) & (
             topk_ids < self._expert_location_metadata.num_physical_experts

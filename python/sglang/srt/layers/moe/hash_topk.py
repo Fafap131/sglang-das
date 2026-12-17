@@ -359,6 +359,13 @@ class HashTopK(nn.Module):
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
             if recorder_topk_ids is not None:
                 _mask_topk_ids_padded_region(recorder_topk_ids, num_token_non_padded)
+        if (
+            getattr(expert_location_dispatch_info, "near_hot_slots", 0)
+            and not num_fused_shared_experts
+        ):
+            from sglang.srt.eplb.near_dispatch import redistribute
+
+            redistribute(topk_ids, num_token_non_padded, expert_location_dispatch_info)
         if recorder_topk_ids is None:
             recorder_topk_ids = topk_ids
         get_global_expert_distribution_recorder().on_select_experts(

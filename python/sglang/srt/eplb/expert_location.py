@@ -65,6 +65,30 @@ def _compute_elastic_expert_layout(
     )
 
 
+def _near_hot_slots(
+    physical_to_logical: torch.Tensor, ep_size: int, num_logical: int
+) -> int:
+    """Find the prefix whose slot-to-logical mapping is identical on all ranks.
+
+    A single compile-time width is shared by all layers. A slot may refer to a
+    different expert from layer to layer, but never across ranks within a layer.
+    """
+    layers, size = physical_to_logical.shape
+    if not layers or ep_size not in (8, 16) or size % ep_size:
+        raise ValueError("Invalid near expert layout dimensions")
+    slots = physical_to_logical.reshape(layers, ep_size, size // ep_size)
+    for layer in slots.tolist():
+        if any(len(set(row)) != len(row) for row in layer):
+            raise ValueError("near requires unique experts within each rank")
+        if {expert for row in layer for expert in row} != set(range(num_logical)):
+            raise ValueError("near requires every logical expert in every layer")
+    aligned = (slots == slots[:, :1]).all(dim=1).all(dim=0)
+    hot = int(aligned.int().cumprod(0).sum().item())
+    if not hot:
+        raise ValueError("near requires a replicated prefix in --init-expert-location")
+    return hot
+
+
 @dataclass
 class ExpertLocationMetadata:
     physical_to_logical_map: torch.Tensor  # (layers, num_physical_experts)
@@ -75,6 +99,7 @@ class ExpertLocationMetadata:
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
+    near_hot_slots: int = 0
 
     # -------------------------------- properties ------------------------------------
 
@@ -165,6 +190,17 @@ class ExpertLocationMetadata:
                     model_config_for_expert_location.num_logical_experts,
                 )
             assert physical_to_logical_map.shape[-1] == common["num_physical_experts"]
+        if get_exec().moe.ep_static_dispatch_policy == "near":
+            expected = (
+                model_config_for_expert_location.num_layers,
+                common["num_physical_experts"],
+            )
+            if tuple(physical_to_logical_map.shape) != expected:
+                raise ValueError(
+                    f"near layout must have shape {expected}, got "
+                    f"{tuple(physical_to_logical_map.shape)}. Check "
+                    "--ep-num-redundant-experts and --init-expert-location."
+                )
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
             physical_to_logical_map=physical_to_logical_map,
             num_logical_experts=model_config_for_expert_location.num_logical_experts,
@@ -290,9 +326,18 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map != -1, dim=-1
         )
 
+        cpu_map = physical_to_logical_map.cpu()
+        hot = 0
+        if get_exec().moe.ep_static_dispatch_policy == "near":
+            hot = _near_hot_slots(
+                cpu_map, ep_size, logical_to_all_physical_map.shape[1]
+            )
+            logger.info("near dispatch: EP=%d, hot slots per rank=%d", ep_size, hot)
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
-            physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
+            physical_to_logical_map_cpu=cpu_map,
+            near_hot_slots=hot,
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
             logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
@@ -322,6 +367,7 @@ class ExpertLocationMetadata:
     ):
         for field in [
             "ep_size",
+            "near_hot_slots",
         ]:
             assert getattr(self, field) == getattr(other, field)
 
@@ -632,7 +678,7 @@ def compute_logical_to_rank_dispatch_physical_map(
 
     r = random.Random(seed)
     dispatch_policy = get_exec().moe.ep_static_dispatch_policy
-    if dispatch_policy not in ("nearest", "locality_fair"):
+    if dispatch_policy not in ("nearest", "locality_fair", "near"):
         raise ValueError(f"Unknown static expert dispatch policy: {dispatch_policy}")
 
     device = logical_to_all_physical_map.device
@@ -661,7 +707,7 @@ def compute_logical_to_rank_dispatch_physical_map(
                 logical_to_all_physical_map, layer_id, logical_expert_id
             )
 
-            if dispatch_policy == "locality_fair":
+            if dispatch_policy in ("locality_fair", "near"):
                 choices = _assign_locality_fair_experts(
                     candidate_physical_expert_ids=candidate_physical_expert_ids,
                     ep_size=ep_size,
