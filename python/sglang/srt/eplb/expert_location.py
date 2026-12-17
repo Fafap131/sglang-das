@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,8 @@ import torch
 import torch.distributed
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
+from sglang.srt.eplb import NEAR_EP_SIZES
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -41,9 +44,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _near_uses_fabric() -> bool:
+    """Match the peer-memory setting of the active HCU MegaMoE runtime."""
+    if get_exec().moe.moe_a2a_backend != "megamoe":
+        return False
+    if envs.SGLANG_HCU_MEGA_MOE_RUNTIME.get().strip().lower() == "megamoe":
+        mode = os.getenv("MEGAMOE_DCU_PEER_MEMORY", "")
+    else:
+        mode = os.getenv("DG_MEGA_PEER_MEMORY") or os.getenv(
+            "MEGAMOE_HCU_PEER_MEMORY", ""
+        )
+    return mode.strip().lower() in ("1", "true", "on", "yes", "rpc", "fabric", "mnvl")
+
+
 def _prefer_same_node_experts() -> bool:
-    import os
     if os.environ.get("ROCSHMEM_IPC_MNVL") == "1":
+        return False
+    if get_exec().moe.ep_static_dispatch_policy == "near" and _near_uses_fabric():
         return False
     from sglang.srt.elastic_ep.elastic_ep import elastic_expanded_world_enabled
 
@@ -74,7 +91,7 @@ def _near_hot_slots(
     different expert from layer to layer, but never across ranks within a layer.
     """
     layers, size = physical_to_logical.shape
-    if not layers or ep_size not in (8, 16) or size % ep_size:
+    if not layers or ep_size not in NEAR_EP_SIZES or size % ep_size:
         raise ValueError("Invalid near expert layout dimensions")
     slots = physical_to_logical.reshape(layers, ep_size, size // ep_size)
     for layer in slots.tolist():
@@ -85,7 +102,11 @@ def _near_hot_slots(
     aligned = (slots == slots[:, :1]).all(dim=1).all(dim=0)
     hot = int(aligned.int().cumprod(0).sum().item())
     if not hot:
-        raise ValueError("near requires a replicated prefix in --init-expert-location")
+        raise ValueError(
+            f"near requires a replicated prefix in --init-expert-location for "
+            f"EP{ep_size} ({size // ep_size} slots per rank). "
+            "Use a layout generated for this EP size."
+        )
     return hot
 
 
@@ -100,6 +121,7 @@ class ExpertLocationMetadata:
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     near_hot_slots: int = 0
+    near_group_size: int = 0
 
     # -------------------------------- properties ------------------------------------
 
@@ -295,6 +317,15 @@ class ExpertLocationMetadata:
                 )
             )
         else:
+            if (
+                num_physical_experts % ep_size
+                and get_exec().moe.ep_static_dispatch_policy == "near"
+            ):
+                raise ValueError(
+                    "near requires the total number of physical experts "
+                    f"({num_physical_experts}) to be divisible by EP{ep_size}. "
+                    "Check --ep-num-redundant-experts."
+                )
             assert num_physical_experts % ep_size == 0
             num_local_physical_experts = num_physical_experts // ep_size
 
@@ -328,16 +359,28 @@ class ExpertLocationMetadata:
 
         cpu_map = physical_to_logical_map.cpu()
         hot = 0
+        group_size = 0
         if get_exec().moe.ep_static_dispatch_policy == "near":
             hot = _near_hot_slots(
                 cpu_map, ep_size, logical_to_all_physical_map.shape[1]
             )
-            logger.info("near dispatch: EP=%d, hot slots per rank=%d", ep_size, hot)
+            group_size = (
+                ep_size // get_parallel().nnodes
+                if _prefer_same_node_experts()
+                else ep_size
+            )
+            logger.info(
+                "near dispatch: EP=%d, hot slots per rank=%d, locality group size=%d",
+                ep_size,
+                hot,
+                group_size,
+            )
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=cpu_map,
             near_hot_slots=hot,
+            near_group_size=group_size,
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
             logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
@@ -368,6 +411,7 @@ class ExpertLocationMetadata:
         for field in [
             "ep_size",
             "near_hot_slots",
+            "near_group_size",
         ]:
             assert getattr(self, field) == getattr(other, field)
 

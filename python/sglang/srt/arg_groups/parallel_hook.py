@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.eplb import NEAR_EP_SIZES
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -797,15 +798,22 @@ def handle_eplb_and_dispatch(server_args: Any):
                 "near requires a fixed --init-expert-location with replicated "
                 "leading slots and cannot be combined with --enable-eplb."
             )
+        if not is_hcu():
+            raise ValueError("near requires a visible HCU device.")
+        if resolved.moe_a2a_backend not in ("megamoe", "deepep"):
+            raise ValueError(
+                "near requires --moe-a2a-backend megamoe or deepep, "
+                f"got {resolved.moe_a2a_backend!r}."
+            )
         if (
-            not is_hcu()
-            or resolved.moe_a2a_backend not in ("megamoe", "deepep")
-            or resolved.ep_size not in (8, 16)
-            or resolved.ep_size != 8 * cfg.nnodes
+            resolved.ep_size not in NEAR_EP_SIZES
+            or cfg.nnodes <= 0
+            or resolved.ep_size % cfg.nnodes
         ):
             raise ValueError(
-                "near requires HCU MegaMoE or DeepEP with eight EP ranks "
-                "per node on one or two nodes."
+                f"near requires EP size in {NEAR_EP_SIZES} and evenly sized nodes, "
+                f"got ep_size={resolved.ep_size}, tp_size={cfg.tp_size}, "
+                f"nnodes={cfg.nnodes}."
             )
 
     # `dynamic` / `fake` switch to the row-index pick; `static` reads a

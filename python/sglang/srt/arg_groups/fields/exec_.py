@@ -941,7 +941,7 @@ class ExecMoe(msgspec.Struct):
         "that preserves same-GPU, then same-node locality while balancing "
         "static bindings among equally local replicas; it does not rebalance "
         "live token traffic. `near` adds per-source token balancing over "
-        "replicated leading slots for HCU top-6 decode (EP8/EP16).",
+        "replicated leading slots for HCU top-6 decode (EP8/EP16/EP32).",
     ] = "nearest"
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False

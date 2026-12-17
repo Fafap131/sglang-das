@@ -1,4 +1,4 @@
-"""Check both near dispatch configurations on one device without a checkpoint."""
+"""Check flat and multi-node near dispatch on one device without a checkpoint."""
 
 import pytest
 import torch
@@ -8,9 +8,12 @@ from sglang.srt.runtime_context import get_parallel
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a Triton device")
-@pytest.mark.parametrize("ep,width,hot", [(8, 56, 9), (16, 30, 5)])
-@pytest.mark.parametrize("rows,valid", [(192, 0), (192, 171), (512, 512)])
-def test_near_dispatch(ep, width, hot, rows, valid):
+@pytest.mark.parametrize(
+    "ep,width,hot,group_size",
+    [(8, 56, 9, 8), (16, 30, 5, 8), (32, 15, 1, 32), (32, 15, 2, 16)],
+)
+@pytest.mark.parametrize("rows,valid", [(1, 1), (192, 0), (192, 171), (512, 512)])
+def test_near_dispatch(ep, width, hot, group_size, rows, valid):
     from sglang.srt.eplb.near_dispatch import record, redistribute
 
     size = ep * width
@@ -31,6 +34,7 @@ def test_near_dispatch(ep, width, hot, rows, valid):
             partial_logical_to_all_physical_map_num_valid=torch.empty(0),
             num_physical_experts=size,
             near_hot_slots=hot,
+            near_group_size=group_size,
             source_rank=source,
         )
         ids = reference.to("cuda", dtype=torch.int32 if ep == 8 else torch.int64)
@@ -51,6 +55,7 @@ def test_near_dispatch(ep, width, hot, rows, valid):
 
         # Integer lower bound with a virtual cost per remote destination.
         n = int(mask.sum())
-        cost = (torch.arange(ep) // 8 != source // 8) * ((n * 70 + 576) // 1152)
+        remote = torch.arange(ep) // group_size != source // group_size
+        cost = remote * ((n * 70 + 576) // 1152)
         peak = (expected.view(ep, width).sum(1) + cost).max()
         assert peak == max((fixed + cost).max(), (n + cost.sum() + ep - 1) // ep)

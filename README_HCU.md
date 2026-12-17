@@ -133,9 +133,11 @@ python -m pytest -q test/ci_tests/test_dsv41_fp8_indexer.py
 
 ## DeepSeek-V4.1 解码侧热点专家分流（可选）
 
-`--ep-static-dispatch-policy near` 先用 `locality_fair` 建立静态映射，再按每个来源卡本步的实际负载分配热点副本。只调整物理专家 ID，保留逻辑专家、TopK 顺序和权重。EP16 对跨节点分配增加虚拟代价，统计只计入真实路由。该策略不增加跨卡集合通信。
+`--ep-static-dispatch-policy near` 先用 `locality_fair` 建立静态映射，再按每个来源卡本步的实际负载分配热点副本。只调整物理专家 ID，保留逻辑专家、TopK 顺序和权重。统计只计入真实路由。该策略不增加跨卡集合通信。
 
-每节点使用 8 个连续 EP rank。下面的参数片段分别对应两份独立的布局文件，启动前请设置 `LAYOUT_EP8` 或 `LAYOUT_EP16` 为容器内可读取的文件路径。
+支持 EP8、EP16 和 EP32。各节点均分连续 EP rank。常规多机部署优先同节点副本，跨节点分配会增加虚拟代价。MegaMoE 使用 Fabric 时，把整个 EP 组视为同一个通信域，静态映射和热点分流均不额外惩罚跨 Pod 路由。`ROCSHMEM_IPC_MNVL=1` 也会启用平坦拓扑。
+
+下面的参数片段分别对应独立的布局文件，启动前请设置相应的 `LAYOUT_EP*` 环境变量。EP16 和 EP32 即使物理专家总数相同，也不能混用这两份布局。
 
 ```bash
 # EP8，单机，384 个逻辑专家，每卡 56 个槽，前 9 个是热点
@@ -147,7 +149,20 @@ python -m pytest -q test/ci_tests/test_dsv41_fp8_indexer.py
 --ep-dispatch-algorithm static --ep-static-dispatch-policy near \
 --ep-num-redundant-experts 96 --init-expert-location "$LAYOUT_EP16" \
 --moe-a2a-backend deepep --deepep-mode low_latency
+
+# EP32，两个 Pod，每个 Pod 16 卡。384 个逻辑专家，每卡 15 个槽，首槽是热点
+# 两边设置相同的 DIST_ADDR（rank 0 的 IP:端口），NODE_RANK 分别设为 0 和 1
+export SGLANG_HCU_MEGA_MOE_RUNTIME=deep_gemm
+export DG_MEGA_PEER_MEMORY=fabric
+# 将以下选项合并到各自的 sglang serve 命令
+--tp-size 32 --attn-dp-size 32 --ep 32 \
+--nnodes 2 --node-rank "$NODE_RANK" --dist-init-addr "$DIST_ADDR" \
+--moe-a2a-backend megamoe --moe-runner-backend deep_gemm \
+--ep-dispatch-algorithm static --ep-static-dispatch-policy near \
+--ep-num-redundant-experts 96 --init-expert-location "$LAYOUT_EP32"
 ```
+
+EP32 示例使用内置的 DeepGEMM 运行时。若已使用独立 MegaMoE 运行时（`SGLANG_HCU_MEGA_MOE_RUNTIME=megamoe`），对应的 Fabric 变量为 `MEGAMOE_DCU_PEER_MEMORY=fabric`。两端须使用相同的运行时和布局文件。示例布局加载后应记录 `near dispatch: EP=32, hot slots per rank=1, locality group size=32`。该日志只确认分流配置，跨 Pod 显存映射仍需要底层 Fabric 支持。
 
 布局文件使用 `physical_to_logical_map`，形状为 [层数, 物理专家总数]，物理槽位按 rank 连续排列。每层内，各 rank 开头的热点槽位必须按相同顺序对应相同逻辑专家。加载时自动检测所有层共有的连续热点槽数。每层需要覆盖所有逻辑专家，单卡内不能重复。请保持布局固定，关闭 `--enable-eplb`。仅对至多 512 行、无融合共享专家的连续 top-6 路由做分流，其他形状保留静态映射。使用集成版时请直接加载本仓库代码，无需额外的路由补丁。
 

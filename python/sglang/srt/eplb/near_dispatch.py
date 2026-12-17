@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.eplb import NEAR_EP_SIZES
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.runtime_context import get_parallel
 
@@ -23,6 +24,7 @@ def _redistribute_and_record(
     n,
     source,
     EP: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
     LG: tl.constexpr,
     WIDTH: tl.constexpr,
     H: tl.constexpr,
@@ -46,13 +48,13 @@ def _redistribute_and_record(
     cnt = hist - tl.where(r == 0, tl.sum((~cold).to(tl.int32), 0), 0)
     total = tl.sum(valid.to(tl.int32), 0)
     # Add virtual load only while choosing quotas. Neither the tokens nor
-    # the physical counts contain this cost. A single host has no penalty.
-    if EP == 16 and COST > 0:
-        remote = ((r + source) % EP) // 8 != source // 8
+    # the physical counts contain this cost. A flat fabric has no penalty.
+    if EP > GROUP_SIZE and COST > 0:
+        remote = ((r + source) % EP) // GROUP_SIZE != source // GROUP_SIZE
         # Normalize the remote penalty to 32 requests x 6 positions x top-6.
         penalty = (total * COST + 576) // 1152
         cnt += tl.where(remote, penalty, 0)
-        total += 8 * penalty
+        total += (EP - GROUP_SIZE) * penalty
     lo = total * 0
     hi = total // EP + 1
     # At most 512 x 6 assignments per source, so ten bisections suffice.
@@ -100,8 +102,17 @@ def redistribute(
         return False
 
     ep = get_parallel().moe_ep_size
-    if ep not in (8, 16) or info.num_physical_experts % ep:
-        raise ValueError("near requires an evenly partitioned EP8 or EP16 layout")
+    group_size = info.near_group_size
+    if (
+        ep not in NEAR_EP_SIZES
+        or info.num_physical_experts % ep
+        or group_size <= 0
+        or ep % group_size
+    ):
+        raise ValueError(
+            f"Invalid near layout: EP={ep}, physical experts={info.num_physical_experts}, "
+            f"locality group size={group_size}"
+        )
     record_counts = (
         counts is not None
         and counts.device == ids.device
@@ -116,6 +127,7 @@ def redistribute(
         ids.numel(),
         info.source_rank,
         EP=ep,
+        GROUP_SIZE=group_size,
         LG=ep.bit_length() - 1,
         WIDTH=info.num_physical_experts // ep,
         H=info.near_hot_slots,

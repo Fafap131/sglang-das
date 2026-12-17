@@ -40,6 +40,7 @@ class ExpertLocationDispatchInfo:
     layer_id: int = 0
     source_rank: int = 0
     near_hot_slots: int = 0
+    near_group_size: int = 0
 
     @classmethod
     def init_new(cls, layer_id: int):
@@ -71,6 +72,7 @@ class ExpertLocationDispatchInfo:
             ],
             num_physical_experts=expert_location_metadata.num_physical_experts,
             near_hot_slots=getattr(expert_location_metadata, "near_hot_slots", 0),
+            near_group_size=getattr(expert_location_metadata, "near_group_size", 0),
         )
 
 

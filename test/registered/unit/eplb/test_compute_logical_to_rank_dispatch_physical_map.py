@@ -4,9 +4,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
+import os
 import unittest
 from collections import Counter
 from random import Random
+from unittest.mock import patch
 
 import torch
 
@@ -14,6 +16,7 @@ from sglang.srt.eplb.expert_location import (
     _assign_locality_fair_experts,
     _compute_logical_to_all_physical_map,
     _near_hot_slots,
+    _prefer_same_node_experts,
     append_trivial_expert_slots,
     compute_logical_to_rank_dispatch_physical_map,
 )
@@ -372,7 +375,7 @@ class TestLocalityFairStaticDispatch(CustomTestCase):
 
 class TestNearStaticDispatch(CustomTestCase):
     def test_infer_common_prefix(self):
-        for ep in (8, 16):
+        for ep in (8, 16, 32):
             # The two hot experts can swap order between layers.
             slots = torch.tensor([[0, 1, 2 + rank] for rank in range(ep)])
             layout = torch.stack([slots, slots[:, [1, 0, 2]]]).flatten(1)
@@ -380,6 +383,46 @@ class TestNearStaticDispatch(CustomTestCase):
             layout[1, :2] = layout[1, :2].flip(0)
             with self.assertRaisesRegex(ValueError, "replicated prefix"):
                 _near_hot_slots(layout, ep, ep + 2)
+
+    def test_reject_layout_from_smaller_ep_with_same_physical_count(self):
+        layout = torch.tensor([[0, i + 1, i + 17, i + 33] for i in range(16)])
+        layout = layout.reshape(1, -1)
+        self.assertEqual(_near_hot_slots(layout, 16, 49), 1)
+        with self.assertRaisesRegex(ValueError, "EP32"):
+            _near_hot_slots(layout, 32, 49)
+
+    @patch("sglang.srt.arg_groups.parallel_hook.is_hcu", return_value=True)
+    def test_near_two_pods(self, _is_hcu):
+        args = ServerArgs(
+            model_path="dummy",
+            tp_size=32,
+            ep_size=32,
+            nnodes=2,
+            moe_a2a_backend="megamoe",
+            ep_dispatch_algorithm="static",
+            ep_static_dispatch_policy="near",
+            ep_num_redundant_experts=96,
+            init_expert_location="ep32.pt",
+        )
+        handle_eplb_and_dispatch(args)
+        args.nnodes = 3
+        with self.assertRaisesRegex(ValueError, "ep_size=32, tp_size=32, nnodes=3"):
+            handle_eplb_and_dispatch(args)
+
+    def test_near_fabric_topology(self):
+        with patch.dict(
+            os.environ,
+            ROCSHMEM_IPC_MNVL="0",
+            DG_MEGA_PEER_MEMORY="fabric",
+            MEGAMOE_DCU_PEER_MEMORY="fabric",
+        ):
+            for backend, policy, prefer_node in (
+                ("megamoe", "near", False),
+                ("megamoe", "locality_fair", True),
+                ("deepep", "near", True),
+            ):
+                with _published(32, 2, backend, ep_static_dispatch_policy=policy):
+                    self.assertEqual(_prefer_same_node_experts(), prefer_node)
 
     def test_reject_duplicate_or_missing_experts(self):
         slots = torch.tensor([[0, i + 1] for i in range(8)]).reshape(1, -1)
